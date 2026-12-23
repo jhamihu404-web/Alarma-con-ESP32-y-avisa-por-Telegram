@@ -1,0 +1,145 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+
+// ====== TUS DATOS ======
+const char* WIFI_SSID     = "Nilva";
+const char* WIFI_PASSWORD = "12345678";
+const char* BOT_TOKEN     = "8874757928:AAFDEC7ChWUKJZIiCWsGOpWTNNlIKxpy_YY";
+const char* CHAT_ID       = "9214895381";
+// =======================
+
+const int PIN_PIR    = 27;
+const int PIN_BUZZER = 25;
+
+const unsigned long INTERVALO_AVISOS = 10000;
+
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+
+volatile bool alarmaActiva = false;
+volatile bool enviarAviso = false;
+unsigned long ultimoAviso = 0;
+unsigned long ultimaConsulta = 0;
+unsigned long ultimaLectura = 0;
+
+void tono(int frecuencia, int duracionMs) {
+  long periodoUs = 1000000L / frecuencia;
+  long ciclos = (long)duracionMs * 1000L / periodoUs;
+  for (long i = 0; i < ciclos; i++) {
+    digitalWrite(PIN_BUZZER, HIGH);
+    delayMicroseconds(periodoUs / 2);
+    digitalWrite(PIN_BUZZER, LOW);
+    delayMicroseconds(periodoUs / 2);
+  }
+}
+
+void sonarAlarma() {
+  for (int i = 0; i < 4; i++) {
+    tono(2000, 250);
+    delay(100);
+  }
+}
+
+void conectarWiFi() {
+  Serial.print("Conectando a WiFi");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.println("Conectado.");
+}
+
+void manejarMensajes(int cantidad) {
+  for (int i = 0; i < cantidad; i++) {
+    String chatId = String(bot.messages[i].chat_id);
+    String texto  = bot.messages[i].text;
+
+    if (chatId != String(CHAT_ID)) {
+      bot.sendMessage(chatId, "No autorizado.", "");
+      continue;
+    }
+
+    if (texto == "/alarma_on") {
+      alarmaActiva = true;
+      bot.sendMessage(chatId, "Alarma ACTIVADA", "");
+    } else if (texto == "/alarma_off") {
+      alarmaActiva = false;
+      bot.sendMessage(chatId, "Alarma DESACTIVADA", "");
+    } else if (texto == "/estado") {
+      bot.sendMessage(chatId, alarmaActiva ? "La alarma esta ACTIVADA" : "La alarma esta DESACTIVADA", "");
+    } else {
+      bot.sendMessage(chatId, "Usa /alarma_on, /alarma_off o /estado", "");
+    }
+  }
+}
+
+// Telegram corre aparte, en el otro nucleo del ESP32
+void tareaTelegram(void *param) {
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      conectarWiFi();
+    }
+
+    if (enviarAviso) {
+      enviarAviso = false;
+      bot.sendMessage(CHAT_ID, "Movimiento detectado!!", "");
+    }
+
+    if (millis() - ultimaConsulta > 1000) {
+      int nuevos = bot.getUpdates(bot.last_message_received + 1);
+      while (nuevos) {
+        manejarMensajes(nuevos);
+        nuevos = bot.getUpdates(bot.last_message_received + 1);
+      }
+      ultimaConsulta = millis();
+    }
+
+    delay(10);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_PIR, INPUT_PULLDOWN);
+
+  // Pitido de prueba: confirma que el buzzer esta bien conectado
+  sonarAlarma();
+
+  conectarWiFi();
+  client.setInsecure();
+
+  Serial.println("Estabilizando PIR (30 s)...");
+  delay(30000);
+
+  bot.sendMessage(CHAT_ID, "Sistema listo. Usa /alarma_on para activar.", "");
+  Serial.println("Listo.");
+
+  xTaskCreatePinnedToCore(tareaTelegram, "telegram", 12288, NULL, 1, NULL, 0);
+}
+
+void loop() {
+  int estadoPIR = digitalRead(PIN_PIR);
+
+  // Muestra 0 o 1 cada medio segundo
+  if (millis() - ultimaLectura > 500) {
+    ultimaLectura = millis();
+    Serial.println(estadoPIR);
+  }
+
+  if (estadoPIR == HIGH && alarmaActiva &&
+      (ultimoAviso == 0 || millis() - ultimoAviso > INTERVALO_AVISOS)) {
+    ultimoAviso = millis();
+    Serial.println("1 -> Movimiento detectado!!");
+    enviarAviso = true;   // el mensaje lo envia la tarea de Telegram
+    sonarAlarma();
+  }
+
+  delay(10);
+}
